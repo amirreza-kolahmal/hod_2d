@@ -1,4 +1,4 @@
-from typing import Dict, Tuple, Any, Optional
+from typing import Dict, Tuple, Any, Optional, Literal
 import numpy as np
 import pandas as pd
 import scipy.special as sp
@@ -65,39 +65,48 @@ def calculate_rsd_factor(redshift: float, cosmo: FLRW = Planck15) -> float:
     return (H_z / h) / (1.0 + redshift)
 
 
+RankMethod = Literal["equal_width", "hybrid_window", "equal_count"]
+
+
 def get_mass_conditioned_ranks(
-    halo_masses: np.ndarray, 
-    values: np.ndarray, 
+    halo_masses: np.ndarray,
+    values: np.ndarray,
     n_bins: int = 100,
-    method: str = "equal_count"
+    method: str = "equal_width",
+    min_bin_size: int = 51,
 ) -> np.ndarray:
-    # Computes mass-conditioned percentile ranks normalized from 0.0 to 1.0.
-    # 
-    # Parameters:
-    # halo_masses: Array of halo masses.
-    # values: Secondary halo property (concentration, environment, etc).
-    # n_bins: Number of mass bins. Default is 100.
-    # method: Binning strategy ('equal_count' or 'equal_width'). Default is 'equal_count'.
-    # 
-    # Returns:
-    # Mass-conditioned percentile ranks in range 0.0 to 1.0 as a numpy array.
-    
-    ranks = np.zeros_like(values, dtype=float)
+    """
+    Computes mass-conditioned percentile ranks normalized to (0.0, 1.0).
 
-    if method == "equal_count":
-        mass_sort_idx = np.argsort(halo_masses)
-        bin_chunks = np.array_split(mass_sort_idx, n_bins)
+    Parameters
+    ----------
+    halo_masses : np.ndarray
+        Host halo masses (e.g., Mvir in Msun/h).
+    values : np.ndarray
+        Secondary halo property (concentration, environment density, etc.).
+    n_bins : int, default=100
+        Number of bins across the halo mass range.
+    method : {'equal_width', 'hybrid_window', 'equal_count'}, default='equal_width'
+        Mass-conditioning strategy:
+        - 'equal_width'   : Fixed d(log10 M) bins (AbacusHOD style; Yuan et al. 2021).
+        - 'hybrid_window' : Fixed d(log10 M) bins where count >= min_bin_size,
+                            with a mass-sorted sliding-window fallback in sparse
+                            tails (Halotools style; Hearin et al. 2016).
+        - 'equal_count'   : Equal halo count quantile bins.
+    min_bin_size : int, default=51
+        Minimum halos per bin before triggering the sliding-window fallback when
+        method='hybrid_window'. An odd integer avoids exact 0.50 median ties.
 
-        for chunk in bin_chunks:
-            n_in_bin = len(chunk)
-            if n_in_bin > 1:
-                bin_vals = values[chunk]
-                raw_ranks = rankdata(bin_vals, method="average")
-                ranks[chunk] = (raw_ranks - 0.5) / n_in_bin
-            elif n_in_bin == 1:
-                ranks[chunk] = 0.5
+    Returns
+    -------
+    ranks : np.ndarray
+        Mass-conditioned percentile ranks in (0.0, 1.0).
+    """
+    n_total = len(values)
+    ranks = np.zeros(n_total, dtype=float)
+    method_key = method.lower()
 
-    elif method in ("equal_width", "fixed_width"):
+    if method_key in ("equal_width", "fixed_width", "abacushod"):
         log_masses = np.log10(halo_masses)
         bin_edges = np.linspace(log_masses.min() - 1e-5, log_masses.max() + 1e-5, n_bins + 1)
         bin_indices = np.digitize(log_masses, bin_edges)
@@ -106,13 +115,64 @@ def get_mass_conditioned_ranks(
             mask = (bin_indices == b)
             n_in_bin = np.sum(mask)
             if n_in_bin > 1:
-                bin_vals = values[mask]
-                raw_ranks = rankdata(bin_vals, method="average")
+                raw_ranks = rankdata(values[mask], method="average")
                 ranks[mask] = (raw_ranks - 0.5) / n_in_bin
             elif n_in_bin == 1:
                 ranks[mask] = 0.5
+
+    elif method_key in ("hybrid_window", "hybrid", "halotools"):
+        log_masses = np.log10(halo_masses)
+        bin_edges = np.linspace(log_masses.min() - 1e-5, log_masses.max() + 1e-5, n_bins + 1)
+        bin_indices = np.digitize(log_masses, bin_edges)
+
+        sparse_mask = np.zeros(n_total, dtype=bool)
+
+        for b in range(1, n_bins + 1):
+            mask = (bin_indices == b)
+            n_in_bin = np.sum(mask)
+            if n_in_bin >= min_bin_size:
+                raw_ranks = rankdata(values[mask], method="average")
+                ranks[mask] = (raw_ranks - 0.5) / n_in_bin
+            elif n_in_bin > 0:
+                sparse_mask |= mask
+
+        if np.any(sparse_mask):
+            w = min(min_bin_size, n_total)
+            half_w = w // 2
+
+            sort_idx = np.argsort(halo_masses, kind="mergesort")
+            sorted_vals = values[sort_idx]
+
+            inv_sort_idx = np.empty(n_total, dtype=int)
+            inv_sort_idx[sort_idx] = np.arange(n_total)
+
+            for orig_idx in np.flatnonzero(sparse_mask):
+                pos = inv_sort_idx[orig_idx]
+                start = max(0, min(pos - half_w, n_total - w))
+                window_vals = sorted_vals[start : start + w]
+                target_val = sorted_vals[pos]
+
+                less = np.sum(window_vals < target_val)
+                equal = np.sum(window_vals == target_val)
+                ranks[orig_idx] = (less + 0.5 * equal) / w
+
+    elif method_key in ("equal_count", "quantile"):
+        mass_sort_idx = np.argsort(halo_masses)
+        bin_chunks = np.array_split(mass_sort_idx, n_bins)
+
+        for chunk in bin_chunks:
+            n_in_bin = len(chunk)
+            if n_in_bin > 1:
+                raw_ranks = rankdata(values[chunk], method="average")
+                ranks[chunk] = (raw_ranks - 0.5) / n_in_bin
+            elif n_in_bin == 1:
+                ranks[chunk] = 0.5
+
     else:
-        raise ValueError("Unknown binning method. Choose equal_count or equal_width.")
+        raise ValueError(
+            f"Unknown ranking method '{method}'. "
+            "Choose 'equal_width', 'hybrid_window', or 'equal_count'."
+        )
 
     return ranks
 
@@ -121,14 +181,15 @@ def get_mass_conditioned_ranks(
 # 3. SBI PRECOMPUTATION UTILITY
 # ==============================================================================
 def precompute_halo_ranks(
-    df: Any, 
-    box_size: float = 400.0, 
-    r_env: float = 5.0, 
+    df: Any,
+    box_size: float = 400.0,
+    r_env: float = 5.0,
     n_bins: int = 100,
-    bin_method: str = "equal_count"
+    bin_method: RankMethod = "equal_width",
+    min_bin_size: int = 51,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Precomputes mass-conditioned concentration and environment density ranks 
+    Precomputes mass-conditioned concentration and environment density ranks
     ONCE before starting SBI inference loops. Auto-sanitizes units if needed.
     """
     # Auto-convert Astropy Tables, dicts, or NumPy records to Pandas
@@ -140,7 +201,7 @@ def precompute_halo_ranks(
     missing = [col for col in required_cols if col not in df.columns]
     if missing:
         raise ValueError(f"Input catalog is missing required columns: {missing}")
-        
+
     # 2. Auto-sanitize Rockstar units (kpc/h to Mpc/h)
     if df["rvir"].max() > 100.0:
         df["rvir"] = df["rvir"] / 1000.0
@@ -149,26 +210,32 @@ def precompute_halo_ranks(
     if "halo_nfw_conc" not in df.columns:
         df["halo_nfw_conc"] = df["rvir"] / df["rs"]
 
-    # 3. Compute Ranks (passing bin_method down!)
+    # 3. Compute Ranks (passing bin_method and min_bin_size down!)
     halo_masses = df["mvir"].to_numpy()
     halo_coords = np.mod(df[["x", "y", "z"]].to_numpy(), box_size)
     halo_coords = np.clip(halo_coords, 0.0, box_size - 1e-7)
-    
+
     conc_ranks = get_mass_conditioned_ranks(
-        halo_masses, df["halo_nfw_conc"].to_numpy(), n_bins=n_bins, method=bin_method
+        halo_masses,
+        df["halo_nfw_conc"].to_numpy(),
+        n_bins=n_bins,
+        method=bin_method,
+        min_bin_size=min_bin_size,
     )
-    
+
     tree = cKDTree(halo_coords, boxsize=box_size)
     neighbor_indices = tree.query_ball_point(halo_coords, r=r_env, workers=-1)
     env_mass_density = np.array([halo_masses[idx].sum() for idx in neighbor_indices])
-    
+
     env_ranks = get_mass_conditioned_ranks(
-        halo_masses, env_mass_density, n_bins=n_bins, method=bin_method
+        halo_masses,
+        env_mass_density,
+        n_bins=n_bins,
+        method=bin_method,
+        min_bin_size=min_bin_size,
     )
-    
+
     return conc_ranks, env_ranks
-
-
 # ==============================================================================
 # DEFAULT HOD PARAMETERS
 # ==============================================================================
@@ -236,15 +303,21 @@ def generate_extended_hod_mock(
     c_flag = 1.0 if params["enable_conc_bias"] else 0.0
     e_flag = 1.0 if params["enable_env_bias"] else 0.0
     
+    # Precompute Heaviside median steps (+1 above 50th percentile, -1 below)
+    s_conc = np.where(conc_ranks >= 0.5, 1.0, -1.0)
+    s_env = np.where(env_ranks >= 0.5, 1.0, -1.0)
+
     # --------------------------------------------------------------------------
-    # A. CENTRAL GALAXIES OCCUPATION & KINEMATICS
+    # A. CENTRAL GALAXIES OCCUPATION & KINEMATICS (HALOTOOLS HEAVISIDE)
     # --------------------------------------------------------------------------
     m_cut = 10**params["logMmin"]
     p_cent_base = 0.5 * sp.erfc(np.log10(m_cut / halo_masses) / params["sigma_logM"])
     
-    raw_shift_cent = (c_flag * params["A_cent"] * (conc_ranks - 0.5) +
-                      e_flag * params["B_cent"] * (env_ranks - 0.5))
-    cent_shift = 4.0 * (p_cent_base * (1.0 - p_cent_base)) * raw_shift_cent
+    # Halotools triangular tent function min(P, 1-P) * step
+    tent = np.minimum(p_cent_base, 1.0 - p_cent_base)
+    raw_shift_cent = (c_flag * params["A_cent"] * s_conc +
+                      e_flag * params["B_cent"] * s_env)
+    cent_shift = tent * raw_shift_cent
     p_cent_eff = np.clip(p_cent_base + cent_shift, 0.0, 1.0)
     
     rand_fs = rng.uniform(0.0, 1.0, len(halo_masses))
@@ -259,13 +332,17 @@ def generate_extended_hod_mock(
     
     cent_vx = halo_velocities[has_central, 0]
     cent_vy = halo_velocities[has_central, 1]
-    cent_vz = halo_velocities[has_central, 2] + rng.normal(0.0, params["alpha_c"] * sigma_1d[has_central])
+    
+    if params["alpha_c"] > 0.0:
+        cent_vz = halo_velocities[has_central, 2] + rng.normal(0.0, params["alpha_c"] * sigma_1d[has_central])
+    else:
+        cent_vz = halo_velocities[has_central, 2]
     
     if apply_rsd:
         cent_z = (cent_z + cent_vz / rsd_factor) % box_size
 
     # --------------------------------------------------------------------------
-    # B. SATELLITE GALAXIES OCCUPATION
+    # B. SATELLITE GALAXIES OCCUPATION (HALOTOOLS HEAVISIDE)
     # --------------------------------------------------------------------------
     m_1 = 10**params["logM1"]
     m_0 = 10**params["logM0"]
@@ -273,8 +350,8 @@ def generate_extended_hod_mock(
     mass_diff = np.maximum(0.0, halo_masses - m_0)
     mean_n_sat_base = (mass_diff / m_1) ** params["alpha"]
     
-    sat_shift = (c_flag * params["A_sat"] * (conc_ranks - 0.5) +
-                 e_flag * params["B_sat"] * (env_ranks - 0.5))
+    sat_shift = (c_flag * params["A_sat"] * s_conc +
+                 e_flag * params["B_sat"] * s_env)
     mean_n_sat_eff = mean_n_sat_base * np.maximum(0.0, 1.0 + sat_shift)
     
     n_sat = rng.poisson(mean_n_sat_eff) * has_central.astype(int)
@@ -287,7 +364,6 @@ def generate_extended_hod_mock(
             "vx": cent_vx, "vy": cent_vy, "vz": cent_vz,
             "is_central": 1
         })
-
     # --------------------------------------------------------------------------
     # C. SATELLITE POSITIONS
     # --------------------------------------------------------------------------
@@ -351,3 +427,4 @@ def generate_extended_hod_mock(
     })
     
     return pd.concat([df_cent, df_sat], ignore_index=True)
+
