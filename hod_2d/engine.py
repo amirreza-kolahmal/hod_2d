@@ -11,6 +11,8 @@ from astropy.cosmology import Planck15, FLRW
 import astropy.constants as const
 import astropy.units as u
 
+__version__ = "0.6.0"
+
 
 # ==============================================================================
 # 1. ASTROPY CONSTANTS & LOOKUP TABLES (INCLUDING 2D BIASED-NFW JEANS TABLE)
@@ -45,7 +47,7 @@ def _compute_biased_jeans_profiles(eta_vals: np.ndarray) -> Tuple[np.ndarray, np
     c_gal = eta_conc * c_dm orbiting in a dark matter NFW potential (c_dm):
 
         sigma_tilde^2(x_dm, eta) = x_dm * (1 + eta * x_dm)^2
-                                   * integral_{x_dm}^{inf} g(y) / [y^3 * (1 + eta * y)^2] dy
+            * integral_{x_dm}^{inf} g(y) / [y^3 * (1 + eta * y)^2] dy
 
     Uses log-space trapezoidal quadrature (dy = y dt) plus the exact analytic
     asymptotic tail beyond y_max = 10^5.
@@ -124,10 +126,10 @@ def get_jeans_dim_sigma_profile(c_gal_bias: float) -> np.ndarray:
 # ==============================================================================
 # 2. HELPER UTILITIES, ENVIRONMENT & MASS-CONDITIONED RANKING
 # ==============================================================================
-REQUIRED_COLUMNS = ["x", "y", "z", "vx", "vy", "vz", "mvir", "rvir", "rs", "vrms"]
+REQUIRED_COLUMNS = ["x", "y", "z", "vx", "vy", "vz", "mvir", "rvir", "rs"]
 
 RankMethod = Literal["sliding_window", "hybrid_window", "equal_width", "equal_count"]
-CentralVelMode = Literal["vrms", "vvir"]
+CentralVelMode = Literal["simbig", "vvir", "vrms"]
 
 
 def calculate_rsd_factor(redshift: float, cosmo: FLRW = Planck15) -> float:
@@ -189,11 +191,11 @@ def sliding_window_ranks(
 ) -> np.ndarray:
     """
     Pure-NumPy replica of halotools.utils.sliding_conditional_percentile:
-    1. Sorts by primary mass while breaking exact mass ties randomly (prevents
-       halo-finder spatial/MPI file order from leaking into local windows).
-    2. Assigns strict integer rank-order slots {0, ..., window_length - 1} inside
-       each window (breaking exact secondary-property ties randomly).
-    3. Maps integer slots into the open interval (0, 1) via (slot + u) / window_length.
+      1. Sorts by primary mass while breaking exact mass ties randomly (prevents
+         halo-finder spatial/MPI file order from leaking into local windows).
+      2. Assigns strict integer rank-order slots {0, ..., window_length - 1} inside
+         each window (breaking exact secondary-property ties randomly).
+      3. Maps integer slots into the open interval (0, 1) via (slot + u) / window_length.
     """
     n = len(masses)
     if window_length % 2 == 0 or window_length < 3:
@@ -377,22 +379,26 @@ def precompute_halo_ranks(
     if missing:
         raise ValueError(f"Input catalog is missing required columns: {missing}")
 
-    # 2. Auto-sanitize Rockstar units (kpc/h to Mpc/h)
-    if df["rvir"].max() > 100.0:
-        df["rvir"] = df["rvir"] / 1000.0
-        df["rs"] = df["rs"] / 1000.0
+    # 2. Auto-sanitize Rockstar units onto a local copy if needed (kpc/h -> Mpc/h)
+    rvir_arr = df["rvir"].to_numpy(dtype=np.float64)
+    rs_arr = df["rs"].to_numpy(dtype=np.float64)
+    if rvir_arr.max() > 100.0:
+        rvir_arr = rvir_arr / 1000.0
+        rs_arr = rs_arr / 1000.0
 
-    if "halo_nfw_conc" not in df.columns:
-        df["halo_nfw_conc"] = df["rvir"] / df["rs"]
+    conc_arr = (
+        df["halo_nfw_conc"].to_numpy(dtype=np.float64)
+        if "halo_nfw_conc" in df.columns
+        else (rvir_arr / rs_arr)
+    )
 
     # 3. Compute Concentration & External Shell Environment Ranks
-    halo_masses = df["mvir"].to_numpy()
-    halo_rvir = df["rvir"].to_numpy()
-    halo_coords = df[["x", "y", "z"]].to_numpy()
+    halo_masses = df["mvir"].to_numpy(dtype=np.float64)
+    halo_coords = df[["x", "y", "z"]].to_numpy(dtype=np.float64)
 
     conc_ranks = get_mass_conditioned_ranks(
         halo_masses,
-        df["halo_nfw_conc"].to_numpy(),
+        conc_arr,
         n_bins=n_bins,
         method=bin_method,
         min_bin_size=min_bin_size,
@@ -403,7 +409,7 @@ def precompute_halo_ranks(
     env_mass_shell = compute_external_halo_environment(
         coords=halo_coords,
         masses=halo_masses,
-        rvir=halo_rvir,
+        rvir=rvir_arr,
         box_size=box_size,
         r_env=r_env,
     )
@@ -430,8 +436,8 @@ DEFAULT_HOD_PARAMS = {
     "logM1": 13.8,
     "logM0": 12.7,
     "alpha": 1.0,
-    "alpha_c": 0.0,      # Default: no central velocity bias (eta_cen)
-    "alpha_s": 1.0,      # Default: unbiased Jeans kinematics (eta_sat)
+    "alpha_c": 0.0,      # Default: no central velocity bias (SimBIG eta_vb.centrals)
+    "alpha_s": 1.0,      # Default: unbiased Jeans kinematics (SimBIG eta_vb.satellites)
     "A_cent": 0.0,       # Default: no concentration assembly bias
     "A_sat": 0.0,
     "B_cent": 0.0,       # Default: no environment assembly bias
@@ -456,20 +462,21 @@ def generate_extended_hod_mock(
     redshift: float = 0.55,
     cosmo: FLRW = Planck15,
     box_size: float = 400.0,
-    central_vel_mode: CentralVelMode = "vrms",
+    central_vel_mode: CentralVelMode = "simbig",
 ) -> pd.DataFrame:
     """
     Generates a full 3D mock galaxy catalog with 2D Assembly Bias (Concentration + Environment),
-    central_prob satellite modulation, 3D Velocity Bias, Biased-NFW Jeans Kinematics,
-    and optional plane-parallel RSD. Does not mutate the input halo catalog DataFrame.
+    central_prob satellite modulation, SimBIG-validated 3D Velocity Bias, Biased-NFW Jeans
+    Kinematics, and optional plane-parallel RSD. Does not mutate the input halo catalog.
 
     Parameters
     ----------
-    central_vel_mode : {'vrms', 'vvir'}, default='vrms'
-        1D host halo velocity dispersion used for central velocity bias (alpha_c):
-        - 'vrms' : Uses Rockstar particle dispersion halo_vrms / sqrt(3).
-        - 'vvir' : Uses physical analytic virial dispersion V_vir / sqrt(3)
-                   (useful for benchmarks against FoF catalogs lacking Vrms).
+    central_vel_mode : {'simbig', 'vvir', 'vrms'}, default='simbig'
+        1D host halo velocity dispersion scale multiplied by alpha_c:
+          - 'simbig' : Uses physical virial velocity V_vir directly (sigma_1d = alpha_c * V_vir),
+                       matching SimBIG's Centrals_vBiasedNFWPhaseSpace convention (Hahn et al. 2023).
+          - 'vvir'   : Uses isotropic 1D virial projection V_vir / sqrt(3).
+          - 'vrms'   : Uses Rockstar particle dispersion halo_vrms / sqrt(3) (requires 'vrms' column).
     """
     if not isinstance(df, pd.DataFrame):
         df = pd.DataFrame(df)
@@ -511,9 +518,9 @@ def generate_extended_hod_mock(
     if apply_rsd and (rsd_factor is None):
         rsd_factor = calculate_rsd_factor(redshift, cosmo)
 
-    # 2. Extract Data
-    halo_coords = df[["x", "y", "z"]].to_numpy(dtype=np.float32)
-    halo_velocities = df[["vx", "vy", "vz"]].to_numpy(dtype=np.float32)
+    # 2. Extract Data (float64 for sub-kpc/h precision across Gpc/h boxes)
+    halo_coords = df[["x", "y", "z"]].to_numpy(dtype=np.float64)
+    halo_velocities = df[["vx", "vy", "vz"]].to_numpy(dtype=np.float64)
     halo_masses = df["mvir"].to_numpy(dtype=np.float64)
     halo_rvir = df["rvir"].to_numpy(dtype=np.float64)
     halo_rs = df["rs"].to_numpy(dtype=np.float64)
@@ -543,24 +550,32 @@ def generate_extended_hod_mock(
     cent_y = halo_coords[has_central, 1] % box_size
     cent_z = halo_coords[has_central, 2] % box_size
 
-    cent_vx = halo_velocities[has_central, 0].astype(np.float64, copy=True)
-    cent_vy = halo_velocities[has_central, 1].astype(np.float64, copy=True)
-    cent_vz = halo_velocities[has_central, 2].astype(np.float64, copy=True)
+    cent_vx = halo_velocities[has_central, 0].copy()
+    cent_vy = halo_velocities[has_central, 1].copy()
+    cent_vz = halo_velocities[has_central, 2].copy()
 
     if params["alpha_c"] > 0.0 and n_cent > 0:
-        if central_vel_mode == "vrms":
-            halo_vrms = df["vrms"].to_numpy(dtype=np.float64)
-            sigma_1d_cent = halo_vrms[has_central] / np.sqrt(3.0)
+        if central_vel_mode == "simbig":
+            # Native SimBIG Centrals_vBiasedNFWPhaseSpace: sigma_1d = alpha_c * V_vir
+            sigma_1d_cent = np.sqrt(
+                (G_CONSTANT * halo_masses[has_central] * (1.0 + redshift))
+                / halo_rvir[has_central]
+            )
         elif central_vel_mode == "vvir":
-            # Physical virial velocity: R_vir,phys = R_vir,com / (1 + z)
             cent_vvir = np.sqrt(
                 (G_CONSTANT * halo_masses[has_central] * (1.0 + redshift))
                 / halo_rvir[has_central]
             )
             sigma_1d_cent = cent_vvir / np.sqrt(3.0)
+        elif central_vel_mode == "vrms":
+            if "vrms" not in df.columns:
+                raise KeyError("central_vel_mode='vrms' requires a 'vrms' column in df.")
+            halo_vrms = df["vrms"].to_numpy(dtype=np.float64)
+            sigma_1d_cent = halo_vrms[has_central] / np.sqrt(3.0)
         else:
             raise ValueError(
-                f"Unknown central_vel_mode '{central_vel_mode}'. Choose 'vrms' or 'vvir'."
+                f"Unknown central_vel_mode '{central_vel_mode}'. "
+                "Choose 'simbig', 'vvir', or 'vrms'."
             )
 
         # Apply independent 3D velocity kicks (required for radial lightcones & 3-axis RSD)
@@ -606,7 +621,7 @@ def generate_extended_hod_mock(
     # C. SATELLITE POSITIONS (BIASED NFW PROFILE WITHIN R_vir)
     # --------------------------------------------------------------------------
     sat_parent_coords = np.repeat(halo_coords, n_sat, axis=0)
-    sat_parent_velocities = np.repeat(halo_velocities, n_sat, axis=0).astype(np.float64)
+    sat_parent_velocities = np.repeat(halo_velocities, n_sat, axis=0)
     sat_rs_dm = np.repeat(halo_rs, n_sat, axis=0)
     sat_rvir = np.repeat(halo_rvir, n_sat, axis=0)
     sat_mvir = np.repeat(halo_masses, n_sat, axis=0)
@@ -620,8 +635,8 @@ def generate_extended_hod_mock(
     sat_c_gal = sat_c_dm * eta_conc
 
     # Sample x_gal = r / r_{s,gal} in [0, c_gal], then map to x_dm = r / r_{s,dm} in [0, c_dm]
-    u = rng.uniform(0.0, 1.0, total_sat)
-    target_g = u * nfw_enclosed_mass(sat_c_gal)
+    u_rad = rng.uniform(0.0, 1.0, total_sat)
+    target_g = u_rad * nfw_enclosed_mass(sat_c_gal)
     sat_x_gal = np.interp(target_g, NFW_G_GRID, NFW_X_GRID)
     sat_x_dm = sat_x_gal / eta_conc
     sat_radii = sat_x_dm * sat_rs_dm  # Strictly bounded by R_vir for all c_gal_bias > 0
@@ -637,7 +652,7 @@ def generate_extended_hod_mock(
     ])
 
     sat_real_coords = (sat_parent_coords + spatial_offset) % box_size
-    sat_z = sat_real_coords[:, 2].astype(np.float64, copy=True)
+    sat_z = sat_real_coords[:, 2].copy()
 
     # --------------------------------------------------------------------------
     # D. SATELLITE KINEMATICS (PHYSICAL V_vir + BIASED-NFW JEANS SOLUTION)
