@@ -525,6 +525,11 @@ def generate_extended_hod_mock(
     halo_rvir = df["rvir"].to_numpy(dtype=np.float64)
     halo_rs = df["rs"].to_numpy(dtype=np.float64)
 
+    # Auto-sanitize Rockstar units (kpc/h -> Mpc/h) to match precompute_halo_ranks
+    if halo_rvir.max() > 100.0:
+        halo_rvir = halo_rvir / 1000.0
+        halo_rs = halo_rs / 1000.0
+
     # Precompute Heaviside median steps (+1 above 50th percentile, -1 below)
     s_conc = np.where(conc_ranks >= 0.5, 1.0, -1.0)
     s_env = np.where(env_ranks >= 0.5, 1.0, -1.0)
