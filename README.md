@@ -7,8 +7,6 @@ A vectorized Python Extended HOD mock galaxy catalog generator featuring **2D As
 ```bash
 pip install git+[https://github.com/amirrezakolahmal/hod_2d.git](https://github.com/amirrezakolahmal/hod_2d.git)
 
-QuickStart
-
 import numpy as np
 import pandas as pd
 from astropy.cosmology import FlatLambdaCDM
