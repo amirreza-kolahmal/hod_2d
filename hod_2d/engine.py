@@ -478,6 +478,13 @@ def generate_extended_hod_mock(
           - 'vvir'   : Uses isotropic 1D virial projection V_vir / sqrt(3).
           - 'vrms'   : Uses Rockstar particle dispersion halo_vrms / sqrt(3) (requires 'vrms' column).
     """
+    for pid_col in ("pid", "PID"):
+        if pid_col in df.columns and np.any(df[pid_col].to_numpy() != -1):
+            warnings.warn(
+                f"Column '{pid_col}' contains values != -1 (subhalos). "
+                "HOD mocks typically expect host halos only (PID == -1)."
+            )
+            
     if not isinstance(df, pd.DataFrame):
         df = pd.DataFrame(df)
 
@@ -524,6 +531,11 @@ def generate_extended_hod_mock(
     halo_masses = df["mvir"].to_numpy(dtype=np.float64)
     halo_rvir = df["rvir"].to_numpy(dtype=np.float64)
     halo_rs = df["rs"].to_numpy(dtype=np.float64)
+
+    # Auto-sanitize Rockstar units (kpc/h -> Mpc/h) to match precompute_halo_ranks
+    if len(halo_rvir) > 0 and halo_rvir.max() > 100.0:
+        halo_rvir = halo_rvir / 1000.0
+        halo_rs = halo_rs / 1000.0
 
     # Precompute Heaviside median steps (+1 above 50th percentile, -1 below)
     s_conc = np.where(conc_ranks >= 0.5, 1.0, -1.0)
