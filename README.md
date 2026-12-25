@@ -1,11 +1,11 @@
 # hod_2d
 
-A pure-NumPy Extended HOD mock galaxy catalog generator with 2D Assembly Bias (Concentration + Environment) and Jeans Kinematics, optimized for Simulation-Based Inference (SBI).
+A vectorized Python Extended HOD mock galaxy catalog generator featuring **2D Assembly Bias** (halo concentration + local environment) and **Jeans satellite kinematics**, built for fast forward-modeling and Simulation-Based Inference (SBI).
 
 ## Installation
 
 ```bash
-pip install git+https://github.com/amirreza-kolahmal/hod_2d.git
+pip install git+[https://github.com/amirrezakolahmal/hod_2d.git](https://github.com/amirrezakolahmal/hod_2d.git)
 
 QuickStart
 
