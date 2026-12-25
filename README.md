@@ -9,21 +9,46 @@ pip install git+[https://github.com/amirrezakolahmal/hod_2d.git](https://github.
 
 QuickStart
 
-import pandas as pd
 import numpy as np
-from fast_sbi_hod import precompute_halo_ranks, generate_extended_hod_mock
+import pandas as pd
+from astropy.cosmology import FlatLambdaCDM
+from hod_2d.engine import (
+    DEFAULT_HOD_PARAMS,
+    precompute_halo_ranks,
+    generate_extended_hod_mock,
+)
 
-# Load catalog
-df_halos = pd.DataFrame(np.load("rockstar_halos.npy"))
+# 1. Load preprocessed host halo catalog (structured .npy, Parquet, or CSV)
+df_halos = pd.read_parquet("rockstar_host_halos.parquet")
 
-# Precompute assembly bias ranks ONCE
-conc_ranks, env_ranks = precompute_halo_ranks(df_halos, box_size=400.0)
+box_size = 1000.0  # Mpc/h
+cosmo = FlatLambdaCDM(H0=67.11, Om0=0.3175, Ob0=0.049)
 
-# Generate mock galaxy catalog
+# 2. Precompute 2D assembly bias ranks ONCE outside your SBI sampling loop
+conc_ranks, env_ranks = precompute_halo_ranks(df_halos, box_size=box_size)
+
+# 3. Configure HOD + assembly bias parameters
+hod_params = {
+    **DEFAULT_HOD_PARAMS,
+    "logMmin": 13.65,
+    "sigma_logM": 0.20,
+    "logM0": 14.00,
+    "logM1": 14.00,
+    "alpha": 1.10,
+    "enable_conc_bias": True,
+    "enable_env_bias": False,
+}
+
+# 4. Generate mock galaxy catalog
+rng = np.random.default_rng(42)
 galaxy_mock = generate_extended_hod_mock(
     df=df_halos,
     conc_ranks=conc_ranks,
     env_ranks=env_ranks,
-    hod_params={"logMmin": 12.8, "enable_conc_bias": True},
-    apply_rsd=True
+    hod_params=hod_params,
+    rng=rng,
+    apply_rsd=True,
+    redshift=0.5,
+    cosmo=cosmo,
+    box_size=box_size,
 )
