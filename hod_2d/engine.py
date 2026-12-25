@@ -358,7 +358,7 @@ def get_mass_conditioned_ranks(
 # ==============================================================================
 def precompute_halo_ranks(
     df: Any,
-    box_size: float = 400.0,
+    box_size: float = 1000.0,
     r_env: float = 5.0,
     n_bins: int = 100,
     bin_method: RankMethod = "sliding_window",
@@ -461,7 +461,7 @@ def generate_extended_hod_mock(
     rsd_factor: Optional[float] = None,
     redshift: float = 0.55,
     cosmo: FLRW = Planck15,
-    box_size: float = 400.0,
+    box_size: float = 1000.0,
     central_vel_mode: CentralVelMode = "simbig",
 ) -> pd.DataFrame:
     """
@@ -478,15 +478,15 @@ def generate_extended_hod_mock(
           - 'vvir'   : Uses isotropic 1D virial projection V_vir / sqrt(3).
           - 'vrms'   : Uses Rockstar particle dispersion halo_vrms / sqrt(3) (requires 'vrms' column).
     """
+    if not isinstance(df, pd.DataFrame):
+        df = pd.DataFrame(df)
+        
     for pid_col in ("pid", "PID"):
         if pid_col in df.columns and np.any(df[pid_col].to_numpy() != -1):
             warnings.warn(
                 f"Column '{pid_col}' contains values != -1 (subhalos). "
                 "HOD mocks typically expect host halos only (PID == -1)."
             )
-            
-    if not isinstance(df, pd.DataFrame):
-        df = pd.DataFrame(df)
 
     # 1. Smart Parameter Merging & Safeguards
     params = DEFAULT_HOD_PARAMS.copy()
